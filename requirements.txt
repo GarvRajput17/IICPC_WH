@@ -1,0 +1,5 @@
+# No additional dependencies beyond benchmark/requirements-t4.txt.
+#
+# Local CPU tests use the same Transformers/Qwen2 code path and do not need
+# extra packages.  On Colab, run benchmark/setup_t4.py to install the pinned
+# PyTorch, TorchVision and Transformers versions.
