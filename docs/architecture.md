@@ -11,6 +11,10 @@ The judge imports `submission.make_engine(context, variant)` and calls
 whose scheduled release time has passed.  The engine keeps unfinished requests
 in its own queue and must make progress when `arrivals` is empty.
 
+The practice runner may pass an optional `config=EngineConfig(...)` so baseline
+chunk-size experiments reach the same adapter path; the judge does not use this
+argument.
+
 `context` exposes:
 
 | Attribute | Use |
@@ -113,10 +117,13 @@ The full oracle is used by unit tests as a stronger independence check.
 ## Diagnostics
 
 `BaselineEngine.diagnostics()` records step count, empty-arrival steps, prefill
-and decode forward counts, chunk-size histogram, maximum active/queue lengths,
-per-request admission wait, prefill chunks, forward time, and cache length.
-The driver adds trigger time, wall time, step trace, and callback timestamps.
-`scripts/run_practice.py` adds peak allocated GPU memory and three-trial medians.
+and decode forward counts, a prefill/decode elapsed-time split, chunk-size
+histogram, maximum active/queue lengths, per-request admission wait, prefill
+chunks, per-request forward time, and cache length.  It also keeps a per-forward
+trace with step, request ID, phase, chunk size and elapsed milliseconds.  The
+driver adds trigger time, wall time, step trace, commit IDs per step, and callback
+timestamps.  `scripts/run_practice.py` adds peak allocated GPU memory and
+three-trial medians.
 
 ## Deliberate Stage 0 simplifications
 
@@ -142,4 +149,5 @@ The driver adds trigger time, wall time, step trace, and callback timestamps.
 | `engine/metrics.py` | TTFT, ITL, Pressure worst-gap, nearest rank |
 | `engine/report.py` | Required raw-result schema and trial medians |
 | `scripts/run_practice.py` | T4 practice replay and artifact writer |
+| `scripts/analyze_results.py` | Read-only step/request bottleneck summary |
 | `tests/` | Canary, lifecycle, oracle, metrics and driver tests |

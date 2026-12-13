@@ -32,6 +32,8 @@ class CanaryTests(unittest.TestCase):
         # The driver rejects emit() outside step() and more than eight commits
         # per request per step; reaching this point means both guards passed.
         self.assertEqual(result.diagnostics["driver"]["step_count"], 4)
+        self.assertEqual(result.step_trace[0]["commits"], ["adapter-canary"])
+        self.assertEqual(result.step_trace[-1]["commits"], ["adapter-canary"])
 
 
 if __name__ == "__main__":

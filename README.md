@@ -19,7 +19,12 @@ tested:
   modes);
 - nearest-rank Burst/Pressure metrics and the required raw-results schema;
 - tiny-model tests for long/non-aligned prefills, >8 queued requests, budgets
-  1/2/64, empty-arrival steps, fresh-state repeatability and pressure timing.
+  1/2/64, empty-arrival steps, fresh-state repeatability and pressure timing;
+- an end-to-end replay of the tokenized public inputs on a tiny Qwen2 model
+  under both the local environment and the pinned Torch 2.12.0 / Transformers
+  5.15.1 environment;
+- a read-only trace analyzer for locating queues, long steps and steady-stream
+  stalls after a measured run.
 
 No performance mechanism has been added yet.  `optimized` and `ablation` are
 aliases of the baseline control until the Stage 0 T4 gate passes.  There are no
@@ -31,7 +36,7 @@ fabricated T4 numbers in this repository.
 python -m unittest discover -s tests -t . -v
 ```
 
-Expected: 23 tests pass.  These use a tiny random Qwen2 model to validate engine
+Expected: 26 tests pass.  These use a tiny random Qwen2 model to validate engine
 lifecycle and measurement plumbing, not Qwen accuracy.
 
 ## T4 baseline run
@@ -61,6 +66,20 @@ The runner:
 
 The command exits nonzero if any request is inexact.  Full instructions and
 troubleshooting are in [`docs/t4_runbook.md`](docs/t4_runbook.md).
+
+After a measured run, inspect the raw traces before choosing the next
+mechanism:
+
+```bash
+python scripts/analyze_results.py \
+  results/raw/E00-stage0-baseline/baseline/burst_run1.json \
+  results/raw/E00-stage0-baseline/baseline/pressure_run1.json
+```
+
+It prints the prefill/decode forward-time split, per-request TTFT and queue
+wait, prefill/decode forward counts, the longest steps with the request and
+forward type responsible, and the steps that overlap each steady stream's worst
+gap.  This is evidence gathering, not tuning.
 
 The eventual final-submission command (valid only after a real mechanism and
 ablation exist) is:
@@ -118,6 +137,7 @@ serialization or host overhead is the actual bottleneck.
 | `engine/metrics.py` | Nearest-rank TTFT/ITL/worst-gap metrics |
 | `engine/report.py` | Required result schema and three-trial medians |
 | `scripts/run_practice.py` | T4 practice replay and artifact writer |
+| `scripts/analyze_results.py` | Read-only raw-trace bottleneck summary |
 | `tests/` | Canary, engine, oracle, metrics, pressure and report tests |
 | `docs/architecture.md` | Design and exactness invariants |
 | `docs/experiments/E00-stage0-baseline.md` | Stage 0 experiment card |

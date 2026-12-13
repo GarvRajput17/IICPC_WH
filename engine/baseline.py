@@ -40,7 +40,7 @@ class BaselineEngine:
     def __init__(
         self,
         context: Any,
-        variant: Literal["optimized", "ablation"] = "optimized",
+        variant: Literal["baseline", "optimized", "ablation"] = "optimized",
         config: EngineConfig | None = None,
         clock: Callable[[], float] = time.perf_counter,
     ):
@@ -71,10 +71,13 @@ class BaselineEngine:
         self.decode_forward_count = 0
         self.total_commits = 0
         self.forward_ms_total = 0.0
+        self.prefill_ms_total = 0.0
+        self.decode_ms_total = 0.0
         self.host_ms_total = 0.0
         self.max_queue_len = 0
         self.max_active_seen = 0
         self.chunk_size_histogram: Counter[int] = Counter()
+        self.forward_trace: list[dict[str, Any]] = []
 
     # ------------------------------------------------------------------
     # Clock and high-level state
@@ -192,7 +195,7 @@ class BaselineEngine:
                 continue
             if state.next_token is None:
                 raise RuntimeError(f"{state.request_id}: decoder has no next input token")
-            token = self._forward(state, [state.next_token])
+            token = self._forward(state, [state.next_token], Phase.DECODE)
             state.decode_forward_count += 1
             self.decode_forward_count += 1
             self._commit(state, token, emit, commit_counts)
@@ -217,7 +220,7 @@ class BaselineEngine:
         chunk_size = min(self.config.prefill_chunk_size, remaining)
         chunk = state.spec.prompt_ids[state.prefill_offset : state.prefill_offset + chunk_size]
 
-        token = self._forward(state, chunk)
+        token = self._forward(state, chunk, Phase.PREFILL)
         state.prefill_offset += chunk_size
         state.prefill_forward_count += 1
         state.prefill_chunks.append(chunk_size)
@@ -231,12 +234,32 @@ class BaselineEngine:
                 state.status = Phase.DECODE
                 state.next_token = token
 
-    def _forward(self, state: RequestState, token_ids: list[int]) -> int:
+    def _forward(
+        self,
+        state: RequestState,
+        token_ids: list[int],
+        phase: Phase,
+    ) -> int:
         started = self.clock()
         token = self.runner.forward(state, token_ids)
         elapsed_ms = (self.clock() - started) * 1000.0
         state.forward_ms += elapsed_ms
         self.forward_ms_total += elapsed_ms
+        if phase is Phase.PREFILL:
+            state.prefill_ms += elapsed_ms
+            self.prefill_ms_total += elapsed_ms
+        else:
+            state.decode_ms += elapsed_ms
+            self.decode_ms_total += elapsed_ms
+        self.forward_trace.append(
+            {
+                "step": self.step_count,
+                "request_id": state.request_id,
+                "phase": phase.value,
+                "chunk_size": len(token_ids),
+                "elapsed_ms": elapsed_ms,
+            }
+        )
         return token
 
     def _commit(
@@ -292,7 +315,10 @@ class BaselineEngine:
             "max_active_seen": self.max_active_seen,
             "prefill_chunk_size_histogram": dict(sorted(self.chunk_size_histogram.items())),
             "forward_ms_total": self.forward_ms_total,
+            "prefill_ms_total": self.prefill_ms_total,
+            "decode_ms_total": self.decode_ms_total,
             "host_ms_total": self.host_ms_total,
+            "forward_trace": self.forward_trace,
             "prefix_tokens_reused": 0,
             "cache_hit_count": 0,
             "cache_hit_tokens": 0,
@@ -316,5 +342,7 @@ class BaselineEngine:
             "decode_forward_count": state.decode_forward_count,
             "prefill_chunks": list(state.prefill_chunks),
             "forward_ms": state.forward_ms,
+            "prefill_ms": state.prefill_ms,
+            "decode_ms": state.decode_ms,
             "cache_len": state.cache_len,
         }

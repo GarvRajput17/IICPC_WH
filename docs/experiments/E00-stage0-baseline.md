@@ -71,8 +71,9 @@ Score metrics: exact request/token fraction, Burst p50/p95/max TTFT, Pressure p9
 worst steady-stream gap, Pressure p50/p95 TTFT, makespan, peak allocated MiB.
 
 Diagnostics: per-request TTFT and commit timestamps, per-request ITL, prefill and
-decode forward counts, chunk-size histogram, queue length, admission wait,
-forward versus host time, step trace, commit counts per step.
+decode forward counts and elapsed-time split, chunk-size histogram, queue length,
+admission wait, forward versus host time, step trace, commit IDs per step, and a
+per-forward trace of step, request ID, phase, chunk size and elapsed time.
 
 ## Acceptance rule
 
@@ -101,10 +102,28 @@ Local foundation status (CPU tiny-model tests):
 - The full public-input pipeline, including pressure trigger scheduling and the
   required result schema, passes on a tiny public-tokenizer model under both the
   local and pinned (Torch 2.12.0 / Transformers 5.15.1) environments.
+- 26 automated tests pass under both environments.  The pinned environment was
+  installed in a clean virtual environment; CUDA was unavailable there, so this
+  is a dependency/API check, not a timing check.
+- `public-inputs.json` produced by the local tokenizer and by the pinned
+  environment has the same SHA-256
+  (`ea026d4ba29da159beeea26b19eca70e92e01fba326f3819cf36811033354f25`).
+- The practice runner completed one fresh Burst and one fresh Pressure replay on
+  the tiny model under the pinned environment and reported
+  `exactness gate passed for all measured runs`.  Those millisecond values are
+  tiny-model plumbing checks and must not be used as benchmark evidence.
+- The analyzer was exercised on those raw traces.  On the tiny-model Pressure
+  run, the worst steady gap overlapped a step containing one 10.99 ms 128-token
+  prefill forward and seven decode forwards totalling 11.83 ms; that run's
+  forward split was 53.1% prefill and 46.9% decode.  The tiny-model Burst split
+  was 41.4% prefill and 58.6% decode.  These numbers only prove that the
+  attribution path works; they say nothing about Qwen on a T4 and must not be
+  used to choose the Stage 1 mechanism.
 
 T4 status: **pending**.  Run the command in `docs/t4_runbook.md`, then record the
 commit SHA, environment, three raw runs, medians and exactness result here.  Do
-not claim a T4 baseline before those artifacts exist.
+not claim a T4 baseline before those artifacts exist.  In particular, the local
+tiny-model step durations are not a substitute for the T4 traces.
 
 Decision: keep the baseline unchanged and treat it as the last known-correct
 checkpoint.  After the T4 gate passes, inspect the step traces and counters to

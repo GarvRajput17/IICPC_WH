@@ -34,7 +34,7 @@ already present.
 python -m unittest discover -s tests -t . -v
 ```
 
-Expected: 23 tests pass.  This validates the canary, tie rule, EOS handling,
+Expected: 26 tests pass.  This validates the canary, tie rule, EOS handling,
 client lifecycle, oracle paths, pressure trigger, metrics and result schema on a
 tiny CPU model.  It does not validate Qwen numerics on the T4.
 
@@ -48,9 +48,13 @@ python scripts/run_practice.py \
   --out results/stage0_baseline.json
 ```
 
-This performs the prescribed warmup before each timed trial, resets peak memory
-statistics after warmup, runs the independent cached 128-token-chunk oracle,
-runs three fresh-state trials per workload, and writes:
+This performs the prescribed two-request warmup before each timed trial, resets
+peak memory statistics after warmup, runs three fresh-state trials per workload,
+then runs the independent cached 128-token-chunk oracle outside the timed region
+and annotates every raw trial with its exactness comparison.  The default
+`--chunk-size 128` is the supplied baseline.  A different chunk size is a later
+experiment; it reaches all three Stage 0 aliases through the same adapter
+config, but no mechanism comparison exists yet.  It writes:
 
 ```text
 results/stage0_baseline.json
@@ -94,7 +98,32 @@ Then inspect `results/stage0_baseline.json`:
 Record the command, commit SHA and environment in
 `docs/experiments/E00-stage0-baseline.md`.
 
-## 6. Optional stronger oracle check
+## 6. Inspect the baseline before changing it
+
+```bash
+python scripts/analyze_results.py \
+  results/raw/E00-stage0-baseline/baseline/burst_run1.json \
+  results/raw/E00-stage0-baseline/baseline/pressure_run1.json
+```
+
+The analyzer prints, without modifying anything:
+
+- engine counters: steps, empty-arrival steps, prefill/decode forwards, active
+  and queue peaks, chunk-size histogram;
+- the total prefill versus decode forward-time split;
+- per-request prompt length, TTFT, queue wait, prefill/decode forwards and
+  largest inter-token gap;
+- the longest steps with their arrivals, committed request IDs and a
+  per-forward breakdown (which request prefilled, chunk size, decode count and
+  elapsed time);
+- for Pressure, each steady stream's worst gap and the overlapping steps with
+  the same forward breakdown.
+
+Use this to decide whether the first mechanism experiment should target long
+prefill chunks, admission/queue order, decode serialization or host overhead.
+Do not select a mechanism from the paper reading list alone.
+
+## 7. Optional stronger oracle check
 
 The default oracle is the reference-style cached path with 128-token chunks.
 For a small workload, the full-recompute oracle can be selected:

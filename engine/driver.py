@@ -73,6 +73,7 @@ class Driver:
         released: set[str] = set()
         in_step = False
         step_commit_counts: dict[str, int] = {}
+        step_commits: list[str] = []
         trigger_ms: float | None = None
         step_trace: list[dict[str, Any]] = []
         empty_arrival_steps = 0
@@ -110,6 +111,7 @@ class Driver:
             if count > 8:
                 raise RuntimeError(f"{request_id}: more than eight commits in one step")
             step_commit_counts[request_id] = count
+            step_commits.append(request_id)
 
             records.append(CommitRecord(token_id=token_id, time_ms=timestamp))
 
@@ -153,6 +155,7 @@ class Driver:
 
             step_start = now_ms()
             step_commit_counts = {}
+            step_commits = []
             in_step = True
             try:
                 self.engine.step([spec.engine_payload() for spec in due], emit)
@@ -170,6 +173,7 @@ class Driver:
                     "arrival_count": len(due),
                     "arrivals": [spec.request_id for spec in due],
                     "commit_count": sum(step_commit_counts.values()),
+                    "commits": list(step_commits),
                 }
             )
 

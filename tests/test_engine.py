@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import unittest
 
+from engine.baseline import EngineConfig
 from engine.driver import Driver, DriverConfig
 from engine.oracle import compare_tokens, generate_full
 from engine.types import Workload
@@ -37,10 +38,30 @@ class BaselineExactnessTests(unittest.TestCase):
         prompt = [1 + (index % 63) for index in range(300)]
         result = run_workload(self.model, [request_row("long", prompt, 5)])
         self.assert_exact(result)
-        request_diag = result.diagnostics["engine"]["requests"]["long"]
+        engine_diag = result.diagnostics["engine"]
+        request_diag = engine_diag["requests"]["long"]
         self.assertEqual(request_diag["prefill_chunks"], [128, 128, 44])
         self.assertGreater(result.empty_arrival_steps, 0)
-        self.assertGreater(result.diagnostics["engine"]["empty_arrival_step_count"], 0)
+        self.assertGreater(engine_diag["empty_arrival_step_count"], 0)
+
+        trace = engine_diag["forward_trace"]
+        self.assertEqual(len(trace), engine_diag["total_target_forward_count"])
+        self.assertEqual(
+            sum(action["phase"] == "prefill" for action in trace),
+            engine_diag["prefill_forward_count"],
+        )
+        self.assertEqual(
+            sum(action["phase"] == "decode" for action in trace),
+            engine_diag["decode_forward_count"],
+        )
+        self.assertAlmostEqual(
+            engine_diag["prefill_ms_total"] + engine_diag["decode_ms_total"],
+            engine_diag["forward_ms_total"],
+        )
+        self.assertAlmostEqual(
+            request_diag["prefill_ms"] + request_diag["decode_ms"],
+            request_diag["forward_ms"],
+        )
 
     def test_simultaneous_and_irregular_arrivals(self) -> None:
         rows = [
@@ -121,6 +142,16 @@ class BaselineExactnessTests(unittest.TestCase):
         context = make_context(self.model)
         with self.assertRaises(ValueError):
             make_engine(context, "baseline")  # type: ignore[arg-type]
+
+    def test_submission_adapter_accepts_practice_config(self) -> None:
+        context = make_context(self.model)
+        engine = make_engine(
+            context,
+            "optimized",
+            config=EngineConfig(prefill_chunk_size=64, max_active=3),
+        )
+        self.assertEqual(engine.config.prefill_chunk_size, 64)
+        self.assertEqual(engine.max_active, 3)
 
 
 class CommitLimitGuardTests(unittest.TestCase):

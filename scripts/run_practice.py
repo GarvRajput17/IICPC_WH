@@ -118,18 +118,26 @@ def make_warmup_workload() -> Workload:
     return Workload.from_rows("warmup", "burst", rows)
 
 
-def create_engine(context: Any, variant: str, chunk_size: int) -> Any:
+def create_engine(
+    context: Any, variant: str, chunk_size: int, max_active: int
+) -> Any:
+    config = EngineConfig(
+        prefill_chunk_size=chunk_size,
+        max_active=max_active,
+    )
     if variant == "baseline":
-        return BaselineEngine(
-            context,
-            variant="baseline",
-            config=EngineConfig(prefill_chunk_size=chunk_size),
-        )
-    return make_engine(context, variant)
+        return BaselineEngine(context, variant="baseline", config=config)
+    return make_engine(context, variant, config=config)
 
 
-def run_warmup(context: Any, variant: str, chunk_size: int, deadline_ms: float) -> None:
-    engine = create_engine(context, variant, chunk_size)
+def run_warmup(
+    context: Any,
+    variant: str,
+    chunk_size: int,
+    max_active: int,
+    deadline_ms: float,
+) -> None:
+    engine = create_engine(context, variant, chunk_size, max_active)
     Driver(
         engine,
         make_warmup_workload(),
@@ -178,6 +186,22 @@ def environment_info(args: argparse.Namespace, model: Any) -> dict[str, Any]:
     }
 
 
+def raw_path_for(
+    args: argparse.Namespace, variant: str, workload_name: str, trial_index: int
+) -> Path:
+    return (
+        args.raw_dir
+        / args.experiment_id
+        / variant
+        / f"{workload_name}_run{trial_index}.json"
+    )
+
+
+def write_json(path: Path, payload: Any) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(json.dumps(payload, indent=2) + "\n", encoding="utf-8")
+
+
 def main() -> int:
     args = parse_args()
     if args.trials < 1:
@@ -216,52 +240,25 @@ def main() -> int:
     environment = environment_info(args, model)
     print(json.dumps(environment, indent=2))
 
-    if args.warmup:
-        print("running prescribed warmup before oracle/timing")
-        run_warmup(context, variants[0], args.chunk_size, args.deadline_ms)
-
-    expected_by_workload: dict[str, dict[str, list[int]]] = {}
-    if not args.skip_oracle:
-        for workload_name in workload_names:
-            print(f"computing independent oracle for {workload_name}")
-            expected_by_workload[workload_name] = oracle_tokens(
-                model,
-                args.device,
-                inputs,
-                workload_name,
-                args.oracle_mode,
-                args.chunk_size,
-            )
-            oracle_path = (
-                args.raw_dir / args.experiment_id / f"oracle_{workload_name}.json"
-            )
-            oracle_path.parent.mkdir(parents=True, exist_ok=True)
-            oracle_path.write_text(
-                json.dumps(
-                    {
-                        "workload": workload_name,
-                        "mode": args.oracle_mode,
-                        "chunk_size": args.chunk_size,
-                        "tokens": expected_by_workload[workload_name],
-                    },
-                    indent=2,
-                )
-                + "\n",
-                encoding="utf-8",
-            )
-            gc.collect()
-            if args.device.startswith("cuda"):
-                torch.cuda.empty_cache()
-
-    variants_doc: dict[str, dict[str, Any]] = {name: {} for name in workload_names}
-    any_inexact = False
+    # Keep every timed trial in memory.  The oracle is intentionally computed
+    # after all measured trials so its GPU work cannot heat or throttle the GPU
+    # during a scored replay.
+    runs_by_workload: dict[str, dict[str, list[dict[str, Any]]]] = {
+        workload_name: {variant: [] for variant in variants}
+        for workload_name in workload_names
+    }
 
     for variant in variants:
         for workload_name in workload_names:
-            runs: list[dict[str, Any]] = []
             for trial_index in range(1, args.trials + 1):
                 if args.warmup:
-                    run_warmup(context, variant, args.chunk_size, args.deadline_ms)
+                    run_warmup(
+                        context,
+                        variant,
+                        args.chunk_size,
+                        args.max_active,
+                        args.deadline_ms,
+                    )
                 gc.collect()
                 if args.device.startswith("cuda"):
                     torch.cuda.empty_cache()
@@ -270,7 +267,9 @@ def main() -> int:
                 # Rebuild the workload each trial: pressure scheduling mutates
                 # held-back requests when the trigger fires.
                 workload = workloads_from_inputs(inputs)[workload_name]
-                engine = create_engine(context, variant, args.chunk_size)
+                engine = create_engine(
+                    context, variant, args.chunk_size, args.max_active
+                )
                 result = Driver(
                     engine,
                     workload,
@@ -283,22 +282,9 @@ def main() -> int:
                 else:
                     peak_mib = 0.0
 
-                tokens = result.token_ids()
-                if workload_name in expected_by_workload:
-                    correctness = compare_tokens(expected_by_workload[workload_name], tokens)
-                else:
-                    correctness = {
-                        "all_requests_exact": None,
-                        "exact_request_fraction": None,
-                        "exact_token_fraction": None,
-                        "mismatched_request_count": None,
-                        "mismatches": [],
-                    }
-                if correctness["all_requests_exact"] is False:
-                    any_inexact = True
-
                 payload = trial_payload(result, peak_mib)
                 metrics = scored_metrics(result)
+                raw_path = raw_path_for(args, variant, workload_name, trial_index)
                 raw_run = {
                     "experiment_id": args.experiment_id,
                     "variant": variant,
@@ -308,7 +294,7 @@ def main() -> int:
                     "metrics": result.metrics,
                     "scored_metrics": metrics,
                     "diagnostics": result.diagnostics,
-                    "correctness": correctness,
+                    "correctness": None,
                     "step_trace": result.step_trace,
                     "config": {
                         "prefill_chunk_size": args.chunk_size,
@@ -317,20 +303,16 @@ def main() -> int:
                         "deadline_ms": args.deadline_ms,
                     },
                 }
-                raw_path = (
-                    args.raw_dir
-                    / args.experiment_id
-                    / variant
-                    / f"{workload_name}_run{trial_index}.json"
-                )
-                raw_path.parent.mkdir(parents=True, exist_ok=True)
-                raw_path.write_text(json.dumps(raw_run, indent=2) + "\n", encoding="utf-8")
-                runs.append(
+                write_json(raw_path, raw_run)
+                runs_by_workload[workload_name][variant].append(
                     {
+                        "result": result,
                         "trial": payload,
                         "metrics": metrics,
                         "diagnostics": result.diagnostics,
-                        "correctness": correctness,
+                        "correctness": None,
+                        "raw_path": raw_path,
+                        "raw_run": raw_run,
                     }
                 )
 
@@ -341,23 +323,87 @@ def main() -> int:
                 )
                 print(
                     f"{variant:9s} {workload_name:8s} run {trial_index} "
-                    f"exact={correctness['all_requests_exact']} "
                     f"primary={primary if primary is None else round(primary, 2)} ms "
                     f"makespan={round(metrics['makespan_ms'], 2)} ms "
                     f"peak={round(peak_mib, 1)} MiB"
                 )
 
-            summary = summarize_trials(runs)
-            summary["raw_runs"] = [
-                str(
-                    args.raw_dir
-                    / args.experiment_id
-                    / variant
-                    / f"{workload_name}_run{trial_index}.json"
-                )
-                for trial_index in range(1, args.trials + 1)
+    expected_by_workload: dict[str, dict[str, list[int]]] = {}
+    if args.skip_oracle:
+        placeholder = {
+            "all_requests_exact": None,
+            "exact_request_fraction": None,
+            "exact_token_fraction": None,
+            "mismatched_request_count": None,
+            "mismatches": [],
+        }
+        for workload_runs in runs_by_workload.values():
+            for entries in workload_runs.values():
+                for entry in entries:
+                    entry["correctness"] = placeholder
+                    entry["raw_run"]["correctness"] = placeholder
+                    write_json(entry["raw_path"], entry["raw_run"])
+        print("oracle skipped: exactness gate was not evaluated")
+    else:
+        for workload_name in workload_names:
+            print(f"computing independent oracle for {workload_name} (outside timing)")
+            expected_by_workload[workload_name] = oracle_tokens(
+                model,
+                args.device,
+                inputs,
+                workload_name,
+                args.oracle_mode,
+                args.chunk_size,
+            )
+            oracle_path = (
+                args.raw_dir / args.experiment_id / f"oracle_{workload_name}.json"
+            )
+            write_json(
+                oracle_path,
+                {
+                    "workload": workload_name,
+                    "mode": args.oracle_mode,
+                    "chunk_size": args.chunk_size,
+                    "tokens": expected_by_workload[workload_name],
+                },
+            )
+            for variant in variants:
+                for entry in runs_by_workload[workload_name][variant]:
+                    correctness = compare_tokens(
+                        expected_by_workload[workload_name],
+                        entry["result"].token_ids(),
+                    )
+                    entry["correctness"] = correctness
+                    entry["raw_run"]["correctness"] = correctness
+                    write_json(entry["raw_path"], entry["raw_run"])
+            gc.collect()
+            if args.device.startswith("cuda"):
+                torch.cuda.empty_cache()
+
+    variants_doc: dict[str, dict[str, Any]] = {name: {} for name in workload_names}
+    any_inexact = False
+    for workload_name in workload_names:
+        for variant in variants:
+            entries = runs_by_workload[workload_name][variant]
+            runs = [
+                {
+                    "trial": entry["trial"],
+                    "metrics": entry["metrics"],
+                    "diagnostics": entry["diagnostics"],
+                    "correctness": entry["correctness"],
+                }
+                for entry in entries
             ]
+            summary = summarize_trials(runs)
+            summary["raw_runs"] = [str(entry["raw_path"]) for entry in entries]
             variants_doc[workload_name][variant] = summary
+            if summary["correctness"]["all_requests_exact"] is False:
+                any_inexact = True
+            print(
+                f"{variant:9s} {workload_name:8s} median "
+                f"exact={summary['correctness']['all_requests_exact']} "
+                f"metrics={json.dumps(summary['metrics'], sort_keys=True)}"
+            )
 
     inputs_info = {
         "path": str(args.inputs),
@@ -396,6 +442,8 @@ def main() -> int:
     args.out.write_text(json.dumps(document, indent=2) + "\n", encoding="utf-8")
     print(f"wrote {args.out}")
 
+    if args.skip_oracle:
+        return 0
     if any_inexact:
         print("EXACTNESS GATE FAILED: see mismatches in raw runs", file=sys.stderr)
         return 1

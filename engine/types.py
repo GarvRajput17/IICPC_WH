@@ -63,6 +63,8 @@ class RequestState:
     decode_forward_count: int = 0
     prefill_chunks: list[int] = field(default_factory=list)
     forward_ms: float = 0.0
+    prefill_ms: float = 0.0
+    decode_ms: float = 0.0
 
     @property
     def request_id(self) -> str:
