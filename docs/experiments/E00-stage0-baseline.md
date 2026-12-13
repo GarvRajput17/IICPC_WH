@@ -120,14 +120,42 @@ Local foundation status (CPU tiny-model tests):
   attribution path works; they say nothing about Qwen on a T4 and must not be
   used to choose the Stage 1 mechanism.
 
-T4 status: **pending**.  Run the command in `docs/t4_runbook.md`, then record the
-commit SHA, environment, three raw runs, medians and exactness result here.  Do
-not claim a T4 baseline before those artifacts exist.  In particular, the local
-tiny-model step durations are not a substitute for the T4 traces.
+T4 status: **passed** (`official_t4_measurement: true`).
 
-Decision: keep the baseline unchanged and treat it as the last known-correct
-checkpoint.  After the T4 gate passes, inspect the step traces and counters to
-choose the smallest next experiment.  The two candidates are a fixed chunk-size
-sweep (to test whether long prefills explain Pressure gaps) and a decode/prefill
-ordering policy (to test whether queue order explains Burst TTFT).  Select one
-based on measured bottleneck evidence, not on the paper reading list alone.
+- **Command:** `python scripts/run_practice.py --variants baseline --workloads burst,pressure --trials 3 --out results/stage0_baseline.json`
+- **Colab commit SHA:** `0c2acdfa43da7db097fe1132cdfcb5e0540d6a64`
+- **Environment:** `Tesla T4`, `torch 2.12.0+cu126`, `transformers 5.15.1`,
+  `Qwen/Qwen2.5-1.5B` (`8faed761d45a263340a0528343f099c05c9a4323`),
+  `torch.float16`, `sdpa`, `cuda 12.6`, `python 3.13.18`,
+  `Linux-6.6.159+-x86_64-with-glibc2.39`
+- **Artifact note:** summary medians and diagnostics below were captured directly
+  from the Colab T4 notebook output; the raw per-trial JSON files
+  (`results/stage0_baseline.json`, `results/raw/E00-stage0-baseline/...`) were
+  generated on the Colab VM (`/content/drafts-on-two-clocks/results/`) and have
+  not yet been copied into the local `results/` directory.
+
+| Workload | Exact req / tok | Primary metric (3-trial median) | p50 / max TTFT (ms) | Makespan (ms) | Peak VRAM (MiB) |
+| --- | --- | --- | --- | ---: | ---: |
+| `burst` | `1.0` / `1.0` (`mismatches: []`) | `burst_p95_ttft_ms`: **8504.674 ms** | 2060.304 / 8504.674 | 11949.825 | 3071.03 |
+| `pressure` | `1.0` / `1.0` (`mismatches: []`) | `pressure_p95_worst_gap_ms`: **386.987 ms** | 2900.415 / 12524.791 | 14047.531 | 3080.76 |
+
+Median engine/driver diagnostics across the three trials:
+
+- **Burst (`12` requests, `288` commits, `60` steps, `56` empty-arrival steps):**
+  - `total_target_forward_count = 306` (`30` prefill, `276` decode, `max_decode_batch_size = 1`, `max_active_seen = 8`, `max_queue_length = 4`)
+  - `forward_ms_total = 11937.189 ms`: **decode `10709.139 ms` (`89.7%`, ~`38.80 ms/fwd`)**, **prefill `1223.999 ms` (`10.3%`, ~`40.80 ms/fwd`)**
+  - `host_ms_total = 11.345 ms`, `driver_wall_ms = 11949.92 ms`
+- **Pressure (`12` requests, `320` commits, `67` steps, `64` empty-arrival steps):**
+  - `total_target_forward_count = 360` (`52` prefill, `308` decode, `max_decode_batch_size = 1`, `max_active_seen = 8`, `max_queue_length = 6`)
+  - `forward_ms_total = 14032.736 ms`: **decode `11960.883 ms` (`85.2%`, ~`38.83 ms/fwd`)**, **prefill `2071.853 ms` (`14.8%`, ~`39.84 ms/fwd`)**
+  - `host_ms_total = 13.352 ms`, `driver_trigger_ms = 286.934 ms`, `driver_wall_ms = 14047.683 ms`
+
+Decision: keep the baseline unchanged as the Stage 0 known-correct control
+checkpoint.  The measured T4 diagnostics show that **decode serialization**
+(`max_decode_batch_size = 1`, ~38.8 ms per single-request decode forward,
+85–90% of total GPU time) dominates both Pressure worst gap (~310 ms of
+serialized decodes + ~40 ms prefill per step) and Burst/Pressure queue-wait
+TTFT, while 128-token prefill chunks are only 10–15% of forward time (~40 ms
+per chunk) and host overhead is < 0.1%.  Therefore, Stage 1 should target
+**exactness-preserving batched decode** (with an `ablation` toggle back to
+serialized decode) rather than starting with a chunk-size sweep.
