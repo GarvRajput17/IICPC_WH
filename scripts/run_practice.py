@@ -54,6 +54,24 @@ def parse_args() -> argparse.Namespace:
         default=None,
         help="KV pack/unpack path for optimized variant (default: e02)",
     )
+    parser.add_argument(
+        "--active-decode-prefill-chunk",
+        type=int,
+        default=None,
+        help="Cap prefill chunk size when active decoders >= --min-decode-for-bound",
+    )
+    parser.add_argument(
+        "--min-decode-for-bound",
+        type=int,
+        default=1,
+        help="Minimum active decoders before bounded prefill policy applies",
+    )
+    parser.add_argument(
+        "--max-consecutive-prefill",
+        type=int,
+        default=None,
+        help="Yield one step without prefill after N consecutive prefill steps while decoding",
+    )
     parser.add_argument("--deadline-ms", type=float, default=90_000.0)
     parser.add_argument("--oracle-mode", choices=["cached", "full"], default="cached")
     parser.add_argument("--experiment-id", default="E00-stage0-baseline")
@@ -130,11 +148,18 @@ def create_engine(
     chunk_size: int,
     max_active: int,
     kv_pack_mode: str | None = None,
+    active_decode_prefill_chunk: int | None = None,
+    min_decode_for_bound: int = 1,
+    max_consecutive_prefill: int | None = None,
 ) -> Any:
+    is_opt = variant == "optimized"
     config = EngineConfig(
-        prefill_chunk_size=chunk_size,
+        prefill_chunk_size=chunk_size if (is_opt or variant == "baseline") else 128,
         max_active=max_active,
-        kv_pack_mode=kv_pack_mode if variant == "optimized" else None,  # type: ignore[arg-type]
+        kv_pack_mode=kv_pack_mode if is_opt else None,  # type: ignore[arg-type]
+        active_decode_prefill_chunk_size=active_decode_prefill_chunk if is_opt else None,
+        min_decode_for_prefill_bound=min_decode_for_bound if is_opt else 1,
+        max_consecutive_prefill_steps=max_consecutive_prefill if is_opt else None,
     )
     if variant == "baseline":
         return BaselineEngine(context, variant="baseline", config=config)
@@ -148,8 +173,20 @@ def run_warmup(
     max_active: int,
     deadline_ms: float,
     kv_pack_mode: str | None = None,
+    active_decode_prefill_chunk: int | None = None,
+    min_decode_for_bound: int = 1,
+    max_consecutive_prefill: int | None = None,
 ) -> None:
-    engine = create_engine(context, variant, chunk_size, max_active, kv_pack_mode)
+    engine = create_engine(
+        context,
+        variant,
+        chunk_size,
+        max_active,
+        kv_pack_mode=kv_pack_mode,
+        active_decode_prefill_chunk=active_decode_prefill_chunk,
+        min_decode_for_bound=min_decode_for_bound,
+        max_consecutive_prefill=max_consecutive_prefill,
+    )
     Driver(
         engine,
         make_warmup_workload(),
@@ -271,6 +308,9 @@ def main() -> int:
                         args.max_active,
                         args.deadline_ms,
                         kv_pack_mode=args.kv_pack_mode,
+                        active_decode_prefill_chunk=args.active_decode_prefill_chunk,
+                        min_decode_for_bound=args.min_decode_for_bound,
+                        max_consecutive_prefill=args.max_consecutive_prefill,
                     )
                 gc.collect()
                 if args.device.startswith("cuda"):
@@ -291,6 +331,9 @@ def main() -> int:
                     args.chunk_size,
                     args.max_active,
                     kv_pack_mode=args.kv_pack_mode,
+                    active_decode_prefill_chunk=args.active_decode_prefill_chunk,
+                    min_decode_for_bound=args.min_decode_for_bound,
+                    max_consecutive_prefill=args.max_consecutive_prefill,
                 )
                 result = Driver(
                     engine,
@@ -328,6 +371,9 @@ def main() -> int:
                         "prefill_chunk_size": args.chunk_size,
                         "max_active": args.max_active,
                         "kv_pack_mode": args.kv_pack_mode,
+                        "active_decode_prefill_chunk": args.active_decode_prefill_chunk,
+                        "min_decode_for_bound": args.min_decode_for_bound,
+                        "max_consecutive_prefill": args.max_consecutive_prefill,
                         "oracle_mode": args.oracle_mode,
                         "deadline_ms": args.deadline_ms,
                     },
@@ -461,6 +507,9 @@ def main() -> int:
             "prefill_chunk_size": args.chunk_size,
             "max_active": args.max_active,
             "kv_pack_mode": args.kv_pack_mode,
+            "active_decode_prefill_chunk": args.active_decode_prefill_chunk,
+            "min_decode_for_bound": args.min_decode_for_bound,
+            "max_consecutive_prefill": args.max_consecutive_prefill,
             "oracle_mode": args.oracle_mode,
             "deadline_ms": args.deadline_ms,
             "trials": args.trials,

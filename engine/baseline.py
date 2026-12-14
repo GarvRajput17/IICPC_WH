@@ -23,6 +23,9 @@ class EngineConfig:
     max_active: int | None = None
     decode_batch_size: int | None = None
     kv_pack_mode: KvPackMode | None = None
+    active_decode_prefill_chunk_size: int | None = None
+    min_decode_for_prefill_bound: int = 1
+    max_consecutive_prefill_steps: int | None = None
 
 
 class BaselineEngine:
@@ -53,6 +56,18 @@ class BaselineEngine:
         self.config = config or EngineConfig()
         if self.config.prefill_chunk_size <= 0:
             raise ValueError("prefill_chunk_size must be positive")
+        if (
+            self.config.active_decode_prefill_chunk_size is not None
+            and self.config.active_decode_prefill_chunk_size <= 0
+        ):
+            raise ValueError("active_decode_prefill_chunk_size must be positive")
+        if self.config.min_decode_for_prefill_bound <= 0:
+            raise ValueError("min_decode_for_prefill_bound must be positive")
+        if (
+            self.config.max_consecutive_prefill_steps is not None
+            and self.config.max_consecutive_prefill_steps <= 0
+        ):
+            raise ValueError("max_consecutive_prefill_steps must be positive")
 
         if self.config.decode_batch_size is not None:
             self.decode_batch_size = int(self.config.decode_batch_size)
@@ -110,6 +125,8 @@ class BaselineEngine:
         self.decode_batch_size_histogram: Counter[int] = Counter()
         self.forward_trace: list[dict[str, Any]] = []
         self.decode_step_trace: list[dict[str, Any]] = []
+        self.scheduler_step_trace: list[dict[str, Any]] = []
+        self._consecutive_prefill_steps = 0
 
     # ------------------------------------------------------------------
     # Clock and high-level state
@@ -151,13 +168,41 @@ class BaselineEngine:
         self._admit()
         self.max_active_seen = max(self.max_active_seen, len(self.active))
 
+        active_decode_count = sum(
+            1 for state in self.active.values() if state.status is Phase.DECODE
+        )
+        active_prefill_count = sum(
+            1 for state in self.active.values() if state.status is Phase.PREFILL
+        )
+        decode_fwd_before = self.decode_forward_count
+        decode_ms_before = self.decode_ms_total
+        prefill_ms_before = self.prefill_ms_total
+
         commit_counts: dict[str, int] = {}
-        self._decode_phase(emit, commit_counts)
-        self._prefill_phase(emit, commit_counts)
+        step_batch_sizes = self._decode_phase(emit, commit_counts)
+        prefill_req_id, prefill_tokens = self._prefill_phase(
+            emit,
+            commit_counts,
+            active_decode_count=active_decode_count,
+        )
 
         step_wall_ms = (self.clock() - step_start) * 1000.0
         forward_step_ms = self.forward_ms_total - forward_before
         self.host_ms_total += max(0.0, step_wall_ms - forward_step_ms)
+        self.scheduler_step_trace.append(
+            {
+                "step": self.step_count,
+                "active_decode_count": active_decode_count,
+                "active_prefill_count": active_prefill_count,
+                "prefill_request_id": prefill_req_id,
+                "prefill_tokens": prefill_tokens,
+                "decode_batch_count": self.decode_forward_count - decode_fwd_before,
+                "decode_batch_sizes": step_batch_sizes,
+                "prefill_ms": self.prefill_ms_total - prefill_ms_before,
+                "decode_ms": self.decode_ms_total - decode_ms_before,
+                "step_wall_ms": step_wall_ms,
+            }
+        )
 
     # ------------------------------------------------------------------
     # Arrival handling and admission
@@ -218,12 +263,12 @@ class BaselineEngine:
         self,
         emit: Callable[[str, int], None],
         commit_counts: dict[str, int],
-    ) -> None:
+    ) -> list[int]:
         # Snapshot at phase entry: a request whose prefill completes later in
         # this step must not also be advanced as a decoder in the same step.
         decoding = [state for state in self.active.values() if state.status is Phase.DECODE]
         if not decoding:
-            return
+            return []
 
         batch_records: list[dict[str, Any]] = []
         completed_in_decode = 0
@@ -286,32 +331,52 @@ class BaselineEngine:
                 else:
                     state.next_token = token
 
+        batch_sizes = [record["batch_size"] for record in batch_records]
         self.decode_step_trace.append(
             {
                 "step": self.step_count,
                 "eligible_count": len(decoding),
-                "batch_sizes": [record["batch_size"] for record in batch_records],
+                "batch_sizes": batch_sizes,
                 "batches": batch_records,
                 "completed_requests": completed_in_decode,
             }
         )
+        return batch_sizes
 
     def _prefill_phase(
         self,
         emit: Callable[[str, int], None],
         commit_counts: dict[str, int],
-    ) -> None:
+        active_decode_count: int = 0,
+    ) -> tuple[str | None, int]:
         state = next(
             (candidate for candidate in self.active.values() if candidate.status is Phase.PREFILL),
             None,
         )
         if state is None:
-            return
+            self._consecutive_prefill_steps = 0
+            return None, 0
+
+        if (
+            self.config.max_consecutive_prefill_steps is not None
+            and active_decode_count >= self.config.min_decode_for_prefill_bound
+            and self._consecutive_prefill_steps >= self.config.max_consecutive_prefill_steps
+        ):
+            self._consecutive_prefill_steps = 0
+            return None, 0
 
         remaining = state.prompt_len - state.prefill_offset
         if remaining <= 0:
             raise RuntimeError(f"{state.request_id}: prefill offset is past the prompt")
-        chunk_size = min(self.config.prefill_chunk_size, remaining)
+
+        chunk_limit = self.config.prefill_chunk_size
+        if (
+            self.config.active_decode_prefill_chunk_size is not None
+            and active_decode_count >= self.config.min_decode_for_prefill_bound
+        ):
+            chunk_limit = min(chunk_limit, self.config.active_decode_prefill_chunk_size)
+
+        chunk_size = min(chunk_limit, remaining)
         chunk = state.spec.prompt_ids[state.prefill_offset : state.prefill_offset + chunk_size]
 
         token = self._forward(state, chunk, Phase.PREFILL)
@@ -320,6 +385,7 @@ class BaselineEngine:
         state.prefill_chunks.append(chunk_size)
         self.prefill_forward_count += 1
         self.chunk_size_histogram[chunk_size] += 1
+        self._consecutive_prefill_steps += 1
 
         if state.prefill_offset == state.prompt_len:
             # The final prompt chunk supplies the first committed token.
@@ -327,6 +393,7 @@ class BaselineEngine:
             if state.status is not Phase.DONE:
                 state.status = Phase.DECODE
                 state.next_token = token
+        return state.request_id, chunk_size
 
     def _forward(
         self,
@@ -425,10 +492,23 @@ class BaselineEngine:
         for request_id, state in self._completed_states().items():
             requests[request_id] = self._request_diagnostics(state)
 
+        prefill_tokens_total = sum(
+            size * count for size, count in self.chunk_size_histogram.items()
+        )
+        avg_prefill_chunk_size = (
+            prefill_tokens_total / self.prefill_forward_count
+            if self.prefill_forward_count > 0
+            else 0.0
+        )
+        max_prefill_chunk_size = max(self.chunk_size_histogram, default=0)
+
         return {
             "variant": self.variant,
             "max_active": self.max_active,
             "prefill_chunk_size": self.config.prefill_chunk_size,
+            "active_decode_prefill_chunk_size": self.config.active_decode_prefill_chunk_size,
+            "min_decode_for_prefill_bound": self.config.min_decode_for_prefill_bound,
+            "max_consecutive_prefill_steps": self.config.max_consecutive_prefill_steps,
             "step_count": self.step_count,
             "empty_arrival_step_count": self.empty_arrival_step_count,
             "prefill_forward_count": self.prefill_forward_count,
@@ -441,6 +521,9 @@ class BaselineEngine:
             "max_queue_length": self.max_queue_len,
             "max_active_seen": self.max_active_seen,
             "prefill_chunk_size_histogram": dict(sorted(self.chunk_size_histogram.items())),
+            "prefill_tokens_total": prefill_tokens_total,
+            "avg_prefill_chunk_size": avg_prefill_chunk_size,
+            "max_prefill_chunk_size": max_prefill_chunk_size,
             "forward_ms_total": self.forward_ms_total,
             "prefill_ms_total": self.prefill_ms_total,
             "decode_ms_total": self.decode_ms_total,
@@ -456,6 +539,7 @@ class BaselineEngine:
             "host_ms_total": self.host_ms_total,
             "forward_trace": self.forward_trace,
             "decode_step_trace": self.decode_step_trace,
+            "scheduler_step_trace": self.scheduler_step_trace,
             "prefix_tokens_reused": 0,
             "cache_hit_count": 0,
             "cache_hit_tokens": 0,

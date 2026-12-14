@@ -211,6 +211,59 @@ def print_pressure_gaps(raw: dict[str, Any]) -> None:
             )
 
 
+def print_prefill_interference(raw: dict[str, Any]) -> None:
+    engine = raw.get("diagnostics", {}).get("engine", {})
+    sched = engine.get("scheduler_step_trace") or []
+    if not sched:
+        return
+    with_prefill = [s for s in sched if s.get("prefill_tokens", 0) > 0]
+    without_prefill = [s for s in sched if s.get("prefill_tokens", 0) == 0]
+    avg_chunk = engine.get("avg_prefill_chunk_size")
+    max_chunk = engine.get("max_prefill_chunk_size")
+    print("\nprefill/decode step summary:")
+    print(
+        f"  prefill_chunks={len(with_prefill)}/{len(sched)} steps "
+        f"avg_chunk={avg_chunk:.2f} max_chunk={max_chunk}"
+    )
+    if with_prefill:
+        mean_with = sum(s["step_wall_ms"] for s in with_prefill) / len(with_prefill)
+        mean_pre = sum(s["prefill_ms"] for s in with_prefill) / len(with_prefill)
+        mean_dec = sum(s["decode_ms"] for s in with_prefill) / len(with_prefill)
+        print(
+            f"  steps WITH prefill:    mean_wall={mean_with:.2f} ms "
+            f"(prefill={mean_pre:.2f} ms, decode={mean_dec:.2f} ms)"
+        )
+    if without_prefill:
+        mean_no = sum(s["step_wall_ms"] for s in without_prefill) / len(without_prefill)
+        print(f"  steps WITHOUT prefill: mean_wall={mean_no:.2f} ms")
+
+    metrics = raw.get("metrics") or {}
+    steady = metrics.get("steady_worst_gap_ms") or {}
+    if not steady:
+        return
+    trial = raw["trial"]
+    steps = raw.get("step_trace") or []
+    sched_by_step = {s["step"]: s for s in sched}
+    print("  steady worst-gap prefill correlation:")
+    for request_id, worst in sorted(steady.items()):
+        commits = trial[request_id]["commit_ms"]
+        best_idx = max(range(1, len(commits)), key=lambda idx: commits[idx] - commits[idx - 1])
+        start, end = commits[best_idx - 1], commits[best_idx]
+        overlapping = [
+            s for s in steps if s["start_ms"] <= end and s["end_ms"] >= start
+        ]
+        prefill_tok = sum(sched_by_step.get(s["step"], {}).get("prefill_tokens", 0) for s in overlapping)
+        prefill_ms = sum(sched_by_step.get(s["step"], {}).get("prefill_ms", 0.0) for s in overlapping)
+        decode_ms = sum(sched_by_step.get(s["step"], {}).get("decode_ms", 0.0) for s in overlapping)
+        dec_counts = [sched_by_step.get(s["step"], {}).get("active_decode_count", 0) for s in overlapping]
+        batches = [sched_by_step.get(s["step"], {}).get("decode_batch_count", 0) for s in overlapping]
+        print(
+            f"    {request_id}: worst={worst:.2f} ms | overlap_prefill={prefill_tok} tok "
+            f"({prefill_ms:.2f} ms) | decode={decode_ms:.2f} ms | "
+            f"active_dec={dec_counts} dec_batches={batches}"
+        )
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("paths", nargs="+", type=Path, help="raw *_runN.json files")
@@ -226,6 +279,7 @@ def main() -> int:
         print_requests(raw, args.top)
         print_long_steps(raw, args.top)
         print_pressure_gaps(raw)
+        print_prefill_interference(raw)
     return 0
 
 
