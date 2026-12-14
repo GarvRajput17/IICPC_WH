@@ -63,8 +63,16 @@ def print_header(raw: dict[str, Any], path: Path) -> None:
         f"decode_fwd={engine.get('decode_forward_count')} "
         f"max_active={engine.get('max_active_seen')} "
         f"max_queue={engine.get('max_queue_length')} "
-        f"chunk_hist={engine.get('prefill_chunk_size_histogram')}"
+        f"chunk_hist={engine.get('prefill_chunk_size_histogram')} "
+        f"decode_hist={engine.get('decode_batch_size_histogram')}"
     )
+    if engine.get("decode_pack_ms_total") is not None:
+        print(
+            "decode_breakdown: "
+            f"pack={engine.get('decode_pack_ms_total', 0.0):.2f} ms "
+            f"model={engine.get('decode_model_ms_total', 0.0):.2f} ms "
+            f"unpack={engine.get('decode_unpack_ms_total', 0.0):.2f} ms"
+        )
     forward_ms = engine.get("forward_ms_total")
     host_ms = engine.get("host_ms_total")
     if forward_ms is not None and host_ms is not None:

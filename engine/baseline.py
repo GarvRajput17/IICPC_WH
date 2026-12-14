@@ -11,30 +11,32 @@ from .types import Phase, RequestSpec, RequestState
 
 @dataclass
 class EngineConfig:
-    """Configuration for the supplied target-only baseline.
+    """Configuration for the engine scheduler and decode batching.
 
-    Stage 0 fixes these values.  Later experiments may add a mechanism switch,
-    but the baseline path must remain available and unchanged.
+    ``decode_batch_size=None`` selects ``4`` for ``variant="optimized"`` and
+    ``1`` (serialized decode) for ``"baseline"`` and ``"ablation"``.
     """
 
     prefill_chunk_size: int = 128
     max_active: int | None = None
+    decode_batch_size: int | None = None
 
 
 class BaselineEngine:
-    """FIFO admission plus the reference step order.
+    """FIFO admission plus the reference step order, with optional decode batching.
 
     Each call to :meth:`step` performs:
 
     1. validate and enqueue the arrivals supplied by the driver;
     2. admit FIFO while fewer than ``context.max_active`` requests are active;
-    3. advance every request that was already decoding by one token, in
-       admission order;
+    3. snapshot requests in ``Phase.DECODE`` at step entry and advance each by
+       one token in admission order (using batches of at most
+       ``decode_batch_size`` when configured);
     4. process one prefill chunk for the oldest request still prefilling;
     5. commit the first token from the final prefill chunk's logits.
 
-    Every forward contains exactly one request.  A request's KV state is created
-    inside this engine instance and is never shared between replays.
+    A request's KV state is created inside this engine instance and is never
+    shared between replays.
     """
 
     def __init__(
@@ -49,6 +51,15 @@ class BaselineEngine:
         if self.config.prefill_chunk_size <= 0:
             raise ValueError("prefill_chunk_size must be positive")
 
+        if self.config.decode_batch_size is not None:
+            self.decode_batch_size = int(self.config.decode_batch_size)
+        elif self.variant == "optimized":
+            self.decode_batch_size = 4
+        else:
+            self.decode_batch_size = 1
+        if self.decode_batch_size <= 0:
+            raise ValueError("decode_batch_size must be positive")
+
         self.model = context.target
         self.device = context.device
         self.eos_id = int(context.eos_id)
@@ -56,8 +67,8 @@ class BaselineEngine:
         if self.max_active <= 0:
             raise ValueError("max_active must be positive")
 
-        self.runner = TargetRunner(self.model, self.device)
         self.clock = clock
+        self.runner = TargetRunner(self.model, self.device, clock=self.clock)
         self.t0: float | None = None
 
         self.queue: deque[RequestSpec] = deque()
@@ -73,11 +84,17 @@ class BaselineEngine:
         self.forward_ms_total = 0.0
         self.prefill_ms_total = 0.0
         self.decode_ms_total = 0.0
+        self.decode_pack_ms_total = 0.0
+        self.decode_model_ms_total = 0.0
+        self.decode_unpack_ms_total = 0.0
         self.host_ms_total = 0.0
         self.max_queue_len = 0
         self.max_active_seen = 0
+        self.max_decode_batch_size = 0
         self.chunk_size_histogram: Counter[int] = Counter()
+        self.decode_batch_size_histogram: Counter[int] = Counter()
         self.forward_trace: list[dict[str, Any]] = []
+        self.decode_step_trace: list[dict[str, Any]] = []
 
     # ------------------------------------------------------------------
     # Clock and high-level state
@@ -190,17 +207,79 @@ class BaselineEngine:
         # Snapshot at phase entry: a request whose prefill completes later in
         # this step must not also be advanced as a decoder in the same step.
         decoding = [state for state in self.active.values() if state.status is Phase.DECODE]
-        for state in decoding:
-            if state.status is not Phase.DECODE:
+        if not decoding:
+            return
+
+        batch_records: list[dict[str, Any]] = []
+        completed_in_decode = 0
+
+        for offset in range(0, len(decoding), self.decode_batch_size):
+            batch = decoding[offset : offset + self.decode_batch_size]
+            if len(batch) == 1:
+                state = batch[0]
+                if state.next_token is None:
+                    raise RuntimeError(f"{state.request_id}: decoder has no next input token")
+                cache_len_before = state.cache_len
+                token = self._forward(state, [state.next_token], Phase.DECODE)
+                elapsed_ms = float(self.forward_trace[-1]["elapsed_ms"])
+                state.decode_forward_count += 1
+                self.decode_forward_count += 1
+                self.decode_batch_size_histogram[1] += 1
+                self.max_decode_batch_size = max(self.max_decode_batch_size, 1)
+                self.decode_model_ms_total += elapsed_ms
+                batch_records.append(
+                    {
+                        "request_ids": [state.request_id],
+                        "batch_size": 1,
+                        "min_cache_len": cache_len_before,
+                        "max_cache_len": cache_len_before,
+                        "pack_ms": 0.0,
+                        "forward_ms": elapsed_ms,
+                        "unpack_ms": 0.0,
+                    }
+                )
+                self._commit(state, token, emit, commit_counts)
+                if state.status is Phase.DONE:
+                    completed_in_decode += 1
+                else:
+                    state.next_token = token
                 continue
-            if state.next_token is None:
-                raise RuntimeError(f"{state.request_id}: decoder has no next input token")
-            token = self._forward(state, [state.next_token], Phase.DECODE)
-            state.decode_forward_count += 1
+
+            tokens, timing = self._forward_decode_batch(batch)
             self.decode_forward_count += 1
-            self._commit(state, token, emit, commit_counts)
-            if state.status is not Phase.DONE:
-                state.next_token = token
+            self.decode_batch_size_histogram[len(batch)] += 1
+            self.max_decode_batch_size = max(self.max_decode_batch_size, len(batch))
+            self.decode_pack_ms_total += timing["pack_ms"]
+            self.decode_model_ms_total += timing["model_ms"]
+            self.decode_unpack_ms_total += timing["unpack_ms"]
+            batch_records.append(
+                {
+                    "request_ids": [state.request_id for state in batch],
+                    "batch_size": len(batch),
+                    "min_cache_len": timing["min_cache_len"],
+                    "max_cache_len": timing["max_cache_len"],
+                    "pack_ms": timing["pack_ms"],
+                    "forward_ms": timing["model_ms"],
+                    "unpack_ms": timing["unpack_ms"],
+                }
+            )
+            for state, token in zip(batch, tokens):
+                state.decode_forward_count += 1
+                self._commit(state, token, emit, commit_counts)
+                if state.status is Phase.DONE:
+                    completed_in_decode += 1
+                else:
+                    state.next_token = token
+
+        self.decode_step_trace.append(
+            {
+                "step": self.step_count,
+                "eligible_count": len(decoding),
+                "batch_sizes": [record["batch_size"] for record in batch_records],
+                "batches": batch_records,
+                "completed_requests": completed_in_decode,
+            }
+        )
 
     def _prefill_phase(
         self,
@@ -256,11 +335,42 @@ class BaselineEngine:
                 "step": self.step_count,
                 "request_id": state.request_id,
                 "phase": phase.value,
+                "batch_size": 1,
                 "chunk_size": len(token_ids),
                 "elapsed_ms": elapsed_ms,
             }
         )
         return token
+
+    def _forward_decode_batch(
+        self, batch: list[RequestState]
+    ) -> tuple[list[int], dict[str, Any]]:
+        started = self.clock()
+        tokens, timing = self.runner.forward_decode_batch(batch)
+        elapsed_ms = (self.clock() - started) * 1000.0
+        per_req_ms = elapsed_ms / len(batch)
+        for state in batch:
+            state.forward_ms += per_req_ms
+            state.decode_ms += per_req_ms
+        self.forward_ms_total += elapsed_ms
+        self.decode_ms_total += elapsed_ms
+        self.forward_trace.append(
+            {
+                "step": self.step_count,
+                "request_id": ",".join(state.request_id for state in batch),
+                "request_ids": [state.request_id for state in batch],
+                "phase": Phase.DECODE.value,
+                "batch_size": len(batch),
+                "chunk_size": 1,
+                "min_cache_len": timing["min_cache_len"],
+                "max_cache_len": timing["max_cache_len"],
+                "pack_ms": timing["pack_ms"],
+                "model_ms": timing["model_ms"],
+                "unpack_ms": timing["unpack_ms"],
+                "elapsed_ms": elapsed_ms,
+            }
+        )
+        return tokens, timing
 
     def _commit(
         self,
@@ -310,15 +420,21 @@ class BaselineEngine:
             "decode_forward_count": self.decode_forward_count,
             "total_target_forward_count": self.prefill_forward_count + self.decode_forward_count,
             "total_commits": self.total_commits,
-            "max_decode_batch_size": 1,
+            "decode_batch_size_limit": self.decode_batch_size,
+            "max_decode_batch_size": self.max_decode_batch_size,
+            "decode_batch_size_histogram": dict(sorted(self.decode_batch_size_histogram.items())),
             "max_queue_length": self.max_queue_len,
             "max_active_seen": self.max_active_seen,
             "prefill_chunk_size_histogram": dict(sorted(self.chunk_size_histogram.items())),
             "forward_ms_total": self.forward_ms_total,
             "prefill_ms_total": self.prefill_ms_total,
             "decode_ms_total": self.decode_ms_total,
+            "decode_pack_ms_total": self.decode_pack_ms_total,
+            "decode_model_ms_total": self.decode_model_ms_total,
+            "decode_unpack_ms_total": self.decode_unpack_ms_total,
             "host_ms_total": self.host_ms_total,
             "forward_trace": self.forward_trace,
+            "decode_step_trace": self.decode_step_trace,
             "prefix_tokens_reused": 0,
             "cache_hit_count": 0,
             "cache_hit_tokens": 0,

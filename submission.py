@@ -39,12 +39,12 @@ def make_engine(
 ) -> Engine:
     """Judge adapter entry point.
 
-    Stage 0 is the correctness and measurement foundation.  Both variants use
-    the supplied FIFO / 128-token-chunk baseline; the first optimization and its
-    ablation will be added only after the Stage 0 T4 gate passes.
+    ``optimized`` uses dynamic B<=4 left-padded batched decode with the
+    baseline FIFO scheduler and 128-token prefill chunks.  ``ablation`` keeps
+    decode serialized (B=1) as the direct control.
 
-    ``config`` is optional and exists only for the practice runner so a baseline
-    chunk-size experiment can reach the same code path as the judge adapter.
+    ``config`` is optional and exists only for the practice runner so baseline
+    or batch-size experiments reach the same code path as the judge adapter.
     The judge calls this factory with two arguments.
     """
 
