@@ -48,6 +48,12 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--dtype", choices=["auto", "float16", "float32"], default="auto")
     parser.add_argument("--chunk-size", type=int, default=128)
     parser.add_argument("--max-active", type=int, default=8)
+    parser.add_argument(
+        "--kv-pack-mode",
+        choices=["e01", "reusable_pack", "e02"],
+        default=None,
+        help="KV pack/unpack path for optimized variant (default: e02)",
+    )
     parser.add_argument("--deadline-ms", type=float, default=90_000.0)
     parser.add_argument("--oracle-mode", choices=["cached", "full"], default="cached")
     parser.add_argument("--experiment-id", default="E00-stage0-baseline")
@@ -119,11 +125,16 @@ def make_warmup_workload() -> Workload:
 
 
 def create_engine(
-    context: Any, variant: str, chunk_size: int, max_active: int
+    context: Any,
+    variant: str,
+    chunk_size: int,
+    max_active: int,
+    kv_pack_mode: str | None = None,
 ) -> Any:
     config = EngineConfig(
         prefill_chunk_size=chunk_size,
         max_active=max_active,
+        kv_pack_mode=kv_pack_mode if variant == "optimized" else None,  # type: ignore[arg-type]
     )
     if variant == "baseline":
         return BaselineEngine(context, variant="baseline", config=config)
@@ -136,8 +147,9 @@ def run_warmup(
     chunk_size: int,
     max_active: int,
     deadline_ms: float,
+    kv_pack_mode: str | None = None,
 ) -> None:
-    engine = create_engine(context, variant, chunk_size, max_active)
+    engine = create_engine(context, variant, chunk_size, max_active, kv_pack_mode)
     Driver(
         engine,
         make_warmup_workload(),
@@ -258,17 +270,27 @@ def main() -> int:
                         args.chunk_size,
                         args.max_active,
                         args.deadline_ms,
+                        kv_pack_mode=args.kv_pack_mode,
                     )
                 gc.collect()
                 if args.device.startswith("cuda"):
                     torch.cuda.empty_cache()
                     torch.cuda.reset_peak_memory_stats()
+                    alloc_before = int(
+                        torch.cuda.memory_stats().get("allocation.all.allocated", 0)
+                    )
+                else:
+                    alloc_before = 0
 
                 # Rebuild the workload each trial: pressure scheduling mutates
                 # held-back requests when the trigger fires.
                 workload = workloads_from_inputs(inputs)[workload_name]
                 engine = create_engine(
-                    context, variant, args.chunk_size, args.max_active
+                    context,
+                    variant,
+                    args.chunk_size,
+                    args.max_active,
+                    kv_pack_mode=args.kv_pack_mode,
                 )
                 result = Driver(
                     engine,
@@ -279,6 +301,12 @@ def main() -> int:
                 if args.device.startswith("cuda"):
                     torch.cuda.synchronize()
                     peak_mib = torch.cuda.max_memory_allocated() / 2**20
+                    alloc_after = int(
+                        torch.cuda.memory_stats().get("allocation.all.allocated", 0)
+                    )
+                    result.diagnostics["engine"]["cuda_allocations"] = max(
+                        0, alloc_after - alloc_before
+                    )
                 else:
                     peak_mib = 0.0
 
@@ -299,6 +327,7 @@ def main() -> int:
                     "config": {
                         "prefill_chunk_size": args.chunk_size,
                         "max_active": args.max_active,
+                        "kv_pack_mode": args.kv_pack_mode,
                         "oracle_mode": args.oracle_mode,
                         "deadline_ms": args.deadline_ms,
                     },
@@ -431,6 +460,7 @@ def main() -> int:
         config={
             "prefill_chunk_size": args.chunk_size,
             "max_active": args.max_active,
+            "kv_pack_mode": args.kv_pack_mode,
             "oracle_mode": args.oracle_mode,
             "deadline_ms": args.deadline_ms,
             "trials": args.trials,

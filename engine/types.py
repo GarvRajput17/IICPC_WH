@@ -51,6 +51,7 @@ class RequestState:
     spec: RequestSpec
     status: Phase = Phase.PREFILL
     past: Any = None
+    kv_buf: Any = None
     cache_len: int = 0
     prefill_offset: int = 0
     next_token: int | None = None
@@ -88,6 +89,7 @@ class RequestState:
         self.status = Phase.DONE
         # KV state is per replay and can be large; drop it when the request ends.
         self.past = None
+        self.kv_buf = None
         self.next_token = None
 
 

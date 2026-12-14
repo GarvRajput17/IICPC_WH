@@ -5,7 +5,7 @@ from collections import Counter, deque
 from dataclasses import dataclass
 from typing import Any, Callable, Literal, Mapping
 
-from .model_runner import TargetRunner
+from .model_runner import KvPackMode, TargetRunner
 from .types import Phase, RequestSpec, RequestState
 
 
@@ -15,11 +15,14 @@ class EngineConfig:
 
     ``decode_batch_size=None`` selects ``4`` for ``variant="optimized"`` and
     ``1`` (serialized decode) for ``"baseline"`` and ``"ablation"``.
+    ``kv_pack_mode=None`` selects ``"e02"`` for ``variant="optimized"`` and
+    ``"e01"`` otherwise.
     """
 
     prefill_chunk_size: int = 128
     max_active: int | None = None
     decode_batch_size: int | None = None
+    kv_pack_mode: KvPackMode | None = None
 
 
 class BaselineEngine:
@@ -67,8 +70,20 @@ class BaselineEngine:
         if self.max_active <= 0:
             raise ValueError("max_active must be positive")
 
+        if self.config.kv_pack_mode is not None:
+            self.kv_pack_mode: KvPackMode = self.config.kv_pack_mode
+        elif self.variant == "optimized":
+            self.kv_pack_mode = "e02"
+        else:
+            self.kv_pack_mode = "e01"
+
         self.clock = clock
-        self.runner = TargetRunner(self.model, self.device, clock=self.clock)
+        self.runner = TargetRunner(
+            self.model,
+            self.device,
+            clock=self.clock,
+            kv_pack_mode=self.kv_pack_mode,
+        )
         self.t0: float | None = None
 
         self.queue: deque[RequestSpec] = deque()
@@ -432,6 +447,12 @@ class BaselineEngine:
             "decode_pack_ms_total": self.decode_pack_ms_total,
             "decode_model_ms_total": self.decode_model_ms_total,
             "decode_unpack_ms_total": self.decode_unpack_ms_total,
+            "kv_pack_mode": self.kv_pack_mode,
+            "kv_pack_allocations": self.runner.kv_pack_allocations,
+            "kv_unpack_allocations": self.runner.kv_unpack_allocations,
+            "kv_total_allocations": (
+                self.runner.kv_pack_allocations + self.runner.kv_unpack_allocations
+            ),
             "host_ms_total": self.host_ms_total,
             "forward_trace": self.forward_trace,
             "decode_step_trace": self.decode_step_trace,

@@ -69,9 +69,12 @@ def print_header(raw: dict[str, Any], path: Path) -> None:
     if engine.get("decode_pack_ms_total") is not None:
         print(
             "decode_breakdown: "
+            f"mode={engine.get('kv_pack_mode')} "
             f"pack={engine.get('decode_pack_ms_total', 0.0):.2f} ms "
             f"model={engine.get('decode_model_ms_total', 0.0):.2f} ms "
-            f"unpack={engine.get('decode_unpack_ms_total', 0.0):.2f} ms"
+            f"unpack={engine.get('decode_unpack_ms_total', 0.0):.2f} ms "
+            f"kv_allocs={engine.get('kv_total_allocations')} "
+            f"(pack={engine.get('kv_pack_allocations')}, unpack={engine.get('kv_unpack_allocations')})"
         )
     forward_ms = engine.get("forward_ms_total")
     host_ms = engine.get("host_ms_total")
